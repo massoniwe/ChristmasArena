@@ -1,0 +1,529 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<title>Летающие сани: подарки-бомбы</title>
+<style>
+  html,body{margin:0;height:100%;overflow:hidden;background:#dfeaf3;font-family:Segoe UI,Arial,sans-serif;color:#fff}
+  canvas{display:block}
+  #menu{position:fixed;inset:0;background:rgba(10,20,40,.88);display:flex;align-items:center;justify-content:center;overflow:auto}
+  #box{max-width:900px;padding:24px;text-align:center}
+  h1{margin:0 0 4px;font-size:34px}
+  .sub{opacity:.7;margin-bottom:18px}
+  .modes label{margin:0 12px;font-size:18px;cursor:pointer}
+  .players{display:flex;gap:20px;justify-content:center;margin:18px 0;flex-wrap:wrap}
+  .card{background:rgba(255,255,255,.08);border-radius:12px;padding:14px 18px;min-width:260px;text-align:left}
+  .card h3{margin:0 0 10px}
+  .card label{display:block;font-size:13px;opacity:.8;margin-top:8px}
+  .card select{width:100%;padding:6px;border-radius:6px;border:0;font-size:15px}
+  .stats{font-size:13px;margin-top:10px;opacity:.9;line-height:1.5}
+  button{background:#d62839;color:#fff;border:0;border-radius:10px;padding:12px 36px;font-size:20px;cursor:pointer}
+  button:hover{background:#ef3b4d}
+  .help{font-size:13px;opacity:.75;margin-top:16px;line-height:1.6}
+  kbd{background:#fff3;border-radius:4px;padding:1px 6px}
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="menu"><div id="box">
+  <h1>🎅 Летающие сани</h1>
+  <div class="sub">Подарки-бомбы над городами · набросок</div>
+  <div class="modes">
+    <label><input type="radio" name="mode" value="solo" checked> Одиночный</label>
+    <label><input type="radio" name="mode" value="coop"> Кооператив (2 игрока)</label>
+  </div>
+  <div class="players" id="players"></div>
+  <button id="start">Старт</button>
+  <div class="help">
+    <b>Игрок 1:</b> <kbd>WASD</kbd> полёт · <kbd>Shift</kbd> ускорение · <kbd>Пробел</kbd> сбросить подарок · <kbd>Q</kbd> сменить подарок · <kbd>T</kbd> телепорт в точку курсора (или клик по мини-карте)<br>
+    <b>Игрок 2:</b> <kbd>Стрелки</kbd> полёт · <kbd>Right Shift</kbd> ускорение · <kbd>Enter</kbd> сбросить · <kbd>,</kbd> сменить подарок · <kbd>.</kbd> телепорт в случайную точку<br>
+    <kbd>Esc</kbd> — меню. Телепорт перезаряжается 60 секунд. В коопе подарки ранят друг друга.
+  </div>
+</div></div>
+
+<script>
+const cv = document.getElementById('c'), ctx = cv.getContext('2d');
+let W, H;
+function resize(){ W = cv.width = innerWidth; H = cv.height = innerHeight; }
+addEventListener('resize', resize); resize();
+
+const WORLD = 4800;
+const TP_COOLDOWN = 60;
+const rnd = (a, b) => a + Math.random() * (b - a);
+const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+
+const CABINS = {
+  sleigh: { name: 'Обычные сани', hp: 100, speed: 1.0 },
+  sofa:   { name: 'Диван',        hp: 170, speed: 0.95 },
+  bath:   { name: 'Ванна',        hp: 260, speed: 0.9 },
+  fridge: { name: 'Холодильник',  hp: 400, speed: 0.78 },
+};
+const GIFTS = {
+  normal: { name: 'Обычный подарок', radius: 60,  dmg: 45,  cd: 0.25, grav: 500, color: '#2e9e4f' },
+  bomb:   { name: 'Подарок-бомба',   radius: 170, dmg: 200, cd: 1.1,  grav: 650, color: '#1a1a1a' },
+};
+const ANIMALS = {
+  deer:     { name: 'Олени',   kind: 'deer',     speed: 1.0,  stam: 1.0, stab: 1.0, size: 1.0, color: '#a0693a' },
+  rhino:    { name: 'Носороги',kind: 'rhino',    speed: 0.82, stam: 1.3, stab: 1.6, size: 1.25, color: '#7d7d85' },
+  elephant: { name: 'Слоны',   kind: 'elephant', speed: 0.66, stam: 1.7, stab: 2.3, size: 1.6, color: '#9aa0aa' },
+};
+
+const KEYS = [
+  { up:'KeyW', down:'KeyS', left:'KeyA', right:'KeyD', drop:'Space', boost:'ShiftLeft', tp:'KeyT', swap:'KeyQ' },
+  { up:'ArrowUp', down:'ArrowDown', left:'ArrowLeft', right:'ArrowRight', drop:'Enter', boost:'ShiftRight', tp:'Period', swap:'Comma' },
+];
+
+const cfg = [
+  { cabin: 'sleigh', gift: 'normal', animal: 'deer' },
+  { cabin: 'sofa',   gift: 'bomb',   animal: 'rhino' },
+];
+
+/* ---------- меню ---------- */
+const opts = (obj, sel) => Object.entries(obj).map(([k, v]) => `<option value="${k}" ${k === sel ? 'selected' : ''}>${v.name}</option>`).join('');
+function buildMenu(){
+  const box = document.getElementById('players');
+  box.innerHTML = cfg.map((c, i) => `
+    <div class="card" id="card${i}">
+      <h3>${i ? '🧑‍🎄 Игрок 2' : '🎅 Игрок 1'}</h3>
+      <label>Кабина (прочность)</label><select data-i="${i}" data-k="cabin">${opts(CABINS, c.cabin)}</select>
+      <label>Скин подарков (разрушаемость)</label><select data-i="${i}" data-k="gift">${opts(GIFTS, c.gift)}</select>
+      <label>Упряжка (скорость / выносливость)</label><select data-i="${i}" data-k="animal">${opts(ANIMALS, c.animal)}</select>
+      <div class="stats" id="stats${i}"></div>
+    </div>`).join('');
+  box.querySelectorAll('select').forEach(s => s.onchange = () => { cfg[s.dataset.i][s.dataset.k] = s.value; updateStats(); });
+  updateStats(); updateMode();
+}
+function updateStats(){
+  cfg.forEach((c, i) => {
+    const cb = CABINS[c.cabin], g = GIFTS[c.gift], a = ANIMALS[c.animal];
+    document.getElementById('stats' + i).innerHTML =
+      `❤️ Прочность: <b>${cb.hp}</b><br>💥 Радиус/урон: <b>${g.radius} / ${g.dmg}</b><br>` +
+      `⚡ Скорость: <b>${Math.round(a.speed * cb.speed * 100)}%</b> · 🫁 Выносл.: <b>${Math.round(a.stam * 100)}%</b> · 🛡 Устойч.: <b>${a.stab}×</b>`;
+  });
+}
+function mode(){ return document.querySelector('input[name=mode]:checked').value; }
+function updateMode(){ document.getElementById('card1').style.display = mode() === 'coop' ? '' : 'none'; }
+document.querySelectorAll('input[name=mode]').forEach(r => r.onchange = updateMode);
+document.getElementById('start').onclick = () => startGame(mode());
+
+/* ---------- состояние ---------- */
+let running = false, gameMode = 'solo', time = 0;
+let buildings = [], trees = [], cities = [], players = [], gifts = [], parts = [], rings = [];
+let cam = { x: 0, y: 0, z: 0.9 }, shake = 0, totalHp = 0;
+const keys = {};
+let mouse = { x: 0, y: 0 };
+let minimap = { x: 0, y: 0, s: 170 };
+let flakes = Array.from({ length: 120 }, () => ({ x: Math.random(), y: Math.random(), s: rnd(1, 3), v: rnd(20, 60) }));
+let msgs = [];
+
+/* ---------- мир ---------- */
+function genWorld(){
+  buildings = []; trees = []; cities = [];
+  const BLOCK = 280, ROAD = 50, N = 4, PITCH = BLOCK + ROAD, SIZE = N * PITCH;
+  const centers = [[1400,1400],[3400,1200],[1200,3400],[3300,3300]];
+  const palette = ['#c9b79c','#b8c4d0','#d4a5a5','#a9c5a0','#cfc3a0','#9fb2c8','#c7a9d0','#d9d2c4'];
+  for (const [cx, cy] of centers) {
+    const ox = cx - SIZE / 2, oy = cy - SIZE / 2;
+    cities.push({ x: ox, y: oy, w: SIZE, h: SIZE });
+    for (let i = 0; i < N; i++) for (let j = 0; j < N; j++) {
+      const bx = ox + i * PITCH + ROAD, by = oy + j * PITCH + ROAD;
+      const t = Math.random();
+      const add = (x, y, w, h) => {
+        const hgt = rnd(20, 80);
+        buildings.push({ x, y, w, h, hgt, hp: (w * h / 200) * (hgt / 40), maxhp: 0, alive: true,
+          color: palette[Math.floor(Math.random() * palette.length)], seed: Math.random(),
+          debris: Array.from({ length: 6 }, () => [rnd(.1,.8), rnd(.1,.8), rnd(.1,.25)]) });
+        const b = buildings[buildings.length - 1]; b.maxhp = b.hp; totalHp += b.maxhp;
+      };
+      if (t < .25) add(bx + 20, by + 20, BLOCK - 40, BLOCK - 40);
+      else if (t < .6) { const s = 120; add(bx+10,by+10,s,s); add(bx+BLOCK-10-s,by+10,s,s); add(bx+10,by+BLOCK-10-s,s,s); add(bx+BLOCK-10-s,by+BLOCK-10-s,s,s); }
+      else if (t < .85) { add(bx+10,by+10,BLOCK-20,120); add(bx+10,by+BLOCK-130,BLOCK-20,120); }
+      else for (let k = 0; k < 5; k++) trees.push({ x: bx + rnd(30, BLOCK - 30), y: by + rnd(30, BLOCK - 30), r: rnd(14, 24) });
+    }
+  }
+  for (let i = 0; i < 700; i++) {
+    const x = rnd(0, WORLD), y = rnd(0, WORLD);
+    if (cities.some(c => x > c.x - 40 && x < c.x + c.w + 40 && y > c.y - 40 && y < c.y + c.h + 40)) continue;
+    trees.push({ x, y, r: rnd(14, 26) });
+  }
+}
+
+function mkPlayer(i, x, y){
+  const c = cfg[i], cb = CABINS[c.cabin], a = ANIMALS[c.animal];
+  return { id: i, x, y, vx: 0, vy: 0, angle: 0, cabinKey: c.cabin, cabin: cb, animal: a, gift: c.gift,
+    hp: cb.hp, maxhp: cb.hp, stam: 100 * a.stam, maxStam: 100 * a.stam, tp: 0, drop: 0, alive: true, respawn: 0,
+    maxV: 360 * a.speed * cb.speed, acc: 1100 * a.speed * cb.speed, score: 0, kills: 0, boosting: false };
+}
+
+function startGame(m){
+  gameMode = m; time = 0; totalHp = 0; gifts = []; parts = []; rings = []; msgs = [];
+  genWorld();
+  players = [mkPlayer(0, cities[0].x + cities[0].w / 2, cities[0].y - 200)];
+  if (m === 'coop') players.push(mkPlayer(1, cities[0].x + cities[0].w / 2 + 120, cities[0].y - 200));
+  cam.x = players[0].x; cam.y = players[0].y;
+  document.getElementById('menu').style.display = 'none';
+  running = true;
+  say('Лети к городу и сбрасывай подарки!');
+}
+function say(t){ msgs.push({ t, life: 3 }); }
+
+/* ---------- ввод ---------- */
+addEventListener('keydown', e => {
+  if (e.code === 'Escape' && running) { running = false; document.getElementById('menu').style.display = 'flex'; return; }
+  if (!running) return;
+  if (['Space','ArrowUp','ArrowDown','ArrowLeft','ArrowRight','Enter'].includes(e.code)) e.preventDefault();
+  if (e.repeat) return;
+  keys[e.code] = true;
+  players.forEach((p, i) => {
+    const k = KEYS[i];
+    if (e.code === k.swap) { p.gift = p.gift === 'normal' ? 'bomb' : 'normal'; }
+    if (e.code === k.tp) {
+      if (i === 0) { const w = toWorld(mouse.x, mouse.y); tele(p, w.x, w.y); }
+      else tele(p, rnd(100, WORLD - 100), rnd(100, WORLD - 100));
+    }
+  });
+});
+addEventListener('keyup', e => { keys[e.code] = false; });
+addEventListener('mousemove', e => { mouse.x = e.clientX; mouse.y = e.clientY; });
+addEventListener('mousedown', e => {
+  if (!running || !players.length) return;
+  const m = minimap;
+  if (e.clientX >= m.x && e.clientX <= m.x + m.s && e.clientY >= m.y && e.clientY <= m.y + m.s)
+    tele(players[0], (e.clientX - m.x) / m.s * WORLD, (e.clientY - m.y) / m.s * WORLD);
+});
+function toWorld(sx, sy){ return { x: (sx - W / 2) / cam.z + cam.x, y: (sy - H / 2) / cam.z + cam.y }; }
+
+function tele(p, x, y){
+  if (!p.alive) return;
+  if (p.tp > 0) { say(`Телепорт перезаряжается: ${Math.ceil(p.tp)} с`); return; }
+  sparkle(p.x, p.y); p.x = clamp(x, 50, WORLD - 50); p.y = clamp(y, 50, WORLD - 50); sparkle(p.x, p.y);
+  p.tp = TP_COOLDOWN;
+}
+function sparkle(x, y){
+  for (let i = 0; i < 40; i++) { const a = rnd(0, 7), s = rnd(40, 260);
+    parts.push({ x, y, vx: Math.cos(a) * s, vy: Math.sin(a) * s, life: rnd(.4, .9), max: .9, size: rnd(2, 5), kind: 'spark', color: Math.random() < .5 ? '#9fe8ff' : '#ffffff', drag: 2 }); }
+  rings.push({ x, y, r: 10, max: 120, t: 0, color: '#9fe8ff' });
+}
+
+/* ---------- логика ---------- */
+function update(dt){
+  time += dt;
+  players.forEach(p => updatePlayer(p, dt));
+  gifts = gifts.filter(g => {
+    g.vz += g.grav * dt; g.z -= g.vz * dt; g.x += g.vx * dt; g.y += g.vy * dt; g.rot += dt * 3;
+    if (g.z <= 0) { explode(g); return false; }
+    return true;
+  });
+  for (const p of parts) { p.x += p.vx * dt; p.y += p.vy * dt; const f = Math.exp(-(p.drag || 1) * dt); p.vx *= f; p.vy *= f; p.life -= dt; }
+  parts = parts.filter(p => p.life > 0);
+  if (parts.length > 2500) parts.splice(0, parts.length - 2500);
+  rings.forEach(r => { r.t += dt; r.r = r.max * Math.min(1, r.t / .5); });
+  rings = rings.filter(r => r.t < .5);
+  msgs.forEach(m => m.life -= dt); msgs = msgs.filter(m => m.life > 0);
+  shake *= Math.exp(-6 * dt);
+  // камера
+  const alive = players.filter(p => p.alive);
+  const tgt = alive.length ? alive : players;
+  const mx = tgt.reduce((s, p) => s + p.x, 0) / tgt.length, my = tgt.reduce((s, p) => s + p.y, 0) / tgt.length;
+  let z = 0.9;
+  if (tgt.length > 1) {
+    const dx = Math.abs(tgt[0].x - tgt[1].x), dy = Math.abs(tgt[0].y - tgt[1].y);
+    z = clamp(Math.min(W / (dx + 700), H / (dy + 700)), 0.3, 0.9);
+  }
+  const k = Math.min(1, dt * 5);
+  cam.x += (mx - cam.x) * k; cam.y += (my - cam.y) * k; cam.z += (z - cam.z) * k;
+}
+
+function updatePlayer(p, dt){
+  const k = KEYS[p.id];
+  p.tp = Math.max(0, p.tp - dt);
+  if (!p.alive) { p.respawn -= dt; if (p.respawn <= 0) respawn(p); return; }
+  let ix = (keys[k.right] ? 1 : 0) - (keys[k.left] ? 1 : 0), iy = (keys[k.down] ? 1 : 0) - (keys[k.up] ? 1 : 0);
+  const len = Math.hypot(ix, iy); if (len) { ix /= len; iy /= len; }
+  const boost = !!keys[k.boost] && p.stam > 1 && len > 0;
+  p.boosting = boost;
+  const maxV = p.maxV * (boost ? 1.7 : 1), acc = p.acc * (boost ? 1.6 : 1);
+  p.vx += ix * acc * dt; p.vy += iy * acc * dt;
+  const sp = Math.hypot(p.vx, p.vy);
+  if (sp > maxV) { const f = 1 - (1 - maxV / sp) * Math.min(1, dt * 8); p.vx *= f; p.vy *= f; }
+  if (!len) { const f = Math.exp(-1.8 * dt); p.vx *= f; p.vy *= f; }
+  if (boost) p.stam = Math.max(0, p.stam - 28 * dt); else p.stam = Math.min(p.maxStam, p.stam + 14 * dt);
+  p.x += p.vx * dt; p.y += p.vy * dt;
+  if (p.x < 30 || p.x > WORLD - 30) { p.vx *= -.5; p.x = clamp(p.x, 30, WORLD - 30); }
+  if (p.y < 30 || p.y > WORLD - 30) { p.vy *= -.5; p.y = clamp(p.y, 30, WORLD - 30); }
+  if (sp > 25) { const ta = Math.atan2(p.vy, p.vx); const d = ((ta - p.angle + Math.PI) % (Math.PI * 2) + Math.PI * 2) % (Math.PI * 2) - Math.PI; p.angle += d * Math.min(1, dt * 6); }
+  p.drop -= dt;
+  if (keys[k.drop] && p.drop <= 0) dropGift(p);
+  if (boost || sp > 100) {
+    const bx = p.x - Math.cos(p.angle) * 60, by = p.y - Math.sin(p.angle) * 60;
+    parts.push({ x: bx, y: by, vx: rnd(-20, 20), vy: rnd(-20, 20), life: .6, max: .6, size: boost ? 4 : 2.5, kind: 'spark', color: boost ? '#ffe27a' : '#ffffff', drag: 2 });
+  }
+}
+function respawn(p){
+  p.alive = true; p.hp = p.maxhp; p.stam = p.maxStam; p.vx = p.vy = 0;
+  p.x = rnd(300, WORLD - 300); p.y = rnd(300, WORLD - 300); sparkle(p.x, p.y);
+}
+
+function dropGift(p){
+  const g = GIFTS[p.gift];
+  gifts.push({ x: p.x, y: p.y, z: 110, vz: 0, vx: p.vx * .7, vy: p.vy * .7, grav: g.grav, type: p.gift, owner: p, rot: rnd(0, 6) });
+  p.drop = g.cd;
+}
+
+function explode(g){
+  const G = GIFTS[g.type], R = G.radius, D = G.dmg, o = g.owner;
+  boom(g.x, g.y, R);
+  for (const b of buildings) {
+    if (!b.alive) continue;
+    const nx = clamp(g.x, b.x, b.x + b.w), ny = clamp(g.y, b.y, b.y + b.h);
+    const d = Math.hypot(g.x - nx, g.y - ny);
+    if (d > R) continue;
+    const dmg = D * (1 - 0.5 * d / R);
+    const dealt = Math.min(dmg, b.hp);
+    b.hp -= dmg; o.score += dealt * .2;
+    if (b.hp <= 0) { b.alive = false; o.score += b.maxhp * .3; collapse(b); }
+  }
+  trees = trees.filter(t => Math.hypot(t.x - g.x, t.y - g.y) > R * .8);
+  for (const p of players) {
+    if (!p.alive || p === o) continue;
+    const d = Math.hypot(p.x - g.x, p.y - g.y);
+    if (d > R + 40) continue;
+    const f = 1 - d / (R + 40) * .7;
+    p.hp -= D * f * .6;
+    const a = Math.atan2(p.y - g.y, p.x - g.x), imp = 500 * f / p.animal.stab;
+    p.vx += Math.cos(a) * imp; p.vy += Math.sin(a) * imp;
+    boom(p.x, p.y, 40);
+    if (p.hp <= 0) {
+      p.alive = false; p.respawn = 4; o.kills++; o.score += 500; boom(p.x, p.y, 120);
+      say(`Игрок ${o.id + 1} сбил игрока ${p.id + 1}!`);
+    }
+  }
+}
+
+function boom(x, y, R){
+  const n = Math.min(80, R * .6 + 10);
+  for (let i = 0; i < n; i++) { const a = rnd(0, 7), s = rnd(.2, 1) * R * 3.2;
+    parts.push({ x, y, vx: Math.cos(a) * s, vy: Math.sin(a) * s, life: rnd(.35, .8), max: .8, size: rnd(R * .08, R * .2), kind: 'fire', color: ['#ffd23f','#ff8c1a','#e8431a'][Math.floor(Math.random() * 3)], drag: 3 }); }
+  for (let i = 0; i < n / 2; i++) { const a = rnd(0, 7), s = rnd(.1, .6) * R * 1.5;
+    parts.push({ x, y, vx: Math.cos(a) * s, vy: Math.sin(a) * s, life: rnd(.8, 1.8), max: 1.8, size: rnd(R * .12, R * .25), kind: 'smoke', color: '#555', drag: 1.5 }); }
+  rings.push({ x, y, r: 5, max: R * 1.1, t: 0, color: '#fff' });
+  const d = Math.hypot(x - cam.x, y - cam.y);
+  shake = Math.max(shake, R / 8 * clamp(1 - d / 1200, 0, 1));
+}
+function collapse(b){
+  for (let i = 0; i < 25; i++)
+    parts.push({ x: b.x + rnd(0, b.w), y: b.y + rnd(0, b.h) - b.hgt / 2, vx: rnd(-150, 150), vy: rnd(-200, 50), life: rnd(.6, 1.4), max: 1.4, size: rnd(3, 8), kind: 'debris', color: b.color, drag: 1.2 });
+  boom(b.x + b.w / 2, b.y + b.h / 2, Math.max(b.w, b.h) * .5);
+}
+
+/* ---------- отрисовка ---------- */
+function shade(hex, f){
+  const n = parseInt(hex.slice(1), 16);
+  const r = (n >> 16 & 255) * f, g = (n >> 8 & 255) * f, b = (n & 255) * f;
+  return `rgb(${r | 0},${g | 0},${b | 0})`;
+}
+
+function draw(){
+  ctx.fillStyle = '#e9f1f8'; ctx.fillRect(0, 0, W, H);
+  if (!players.length) return;
+  ctx.save();
+  const sx = shake ? rnd(-shake, shake) : 0, sy = shake ? rnd(-shake, shake) : 0;
+  ctx.translate(W / 2 + sx, H / 2 + sy); ctx.scale(cam.z, cam.z); ctx.translate(-cam.x, -cam.y);
+  const vx0 = cam.x - W / 2 / cam.z - 100, vx1 = cam.x + W / 2 / cam.z + 100;
+  const vy0 = cam.y - H / 2 / cam.z - 150, vy1 = cam.y + H / 2 / cam.z + 100;
+  const vis = (x, y, w, h) => x < vx1 && x + w > vx0 && y < vy1 && y + h > vy0;
+
+  // граница мира
+  ctx.fillStyle = '#c9d6e2'; ctx.fillRect(-2000, -2000, WORLD + 4000, WORLD + 4000);
+  ctx.fillStyle = '#f4f8fb'; ctx.fillRect(0, 0, WORLD, WORLD);
+
+  // города (дороги)
+  for (const c of cities) if (vis(c.x, c.y, c.w, c.h)) { ctx.fillStyle = '#6a7380'; ctx.fillRect(c.x, c.y, c.w, c.h);
+    ctx.strokeStyle = '#f0d36a'; ctx.setLineDash([20, 20]); ctx.lineWidth = 3;
+    for (let i = 0; i <= 4; i++) { const o = i * 330 + 25; ctx.beginPath(); ctx.moveTo(c.x + o, c.y); ctx.lineTo(c.x + o, c.y + c.h); ctx.moveTo(c.x, c.y + o); ctx.lineTo(c.x + c.w, c.y + o); ctx.stroke(); }
+    ctx.setLineDash([]);
+    for (let i = 0; i < 4; i++) for (let j = 0; j < 4; j++) { ctx.fillStyle = '#e4ebf1'; ctx.fillRect(c.x + i * 330 + 50, c.y + j * 330 + 50, 280, 280); }
+  }
+
+  // деревья
+  for (const t of trees) if (vis(t.x - 30, t.y - 30, 60, 60)) {
+    ctx.fillStyle = 'rgba(0,0,0,.15)'; ctx.beginPath(); ctx.ellipse(t.x + 6, t.y + 8, t.r, t.r * .6, 0, 0, 7); ctx.fill();
+    ctx.fillStyle = '#2f6b45'; ctx.beginPath(); ctx.arc(t.x, t.y - 6, t.r, 0, 7); ctx.fill();
+    ctx.fillStyle = '#f5faff'; ctx.beginPath(); ctx.arc(t.x - t.r * .2, t.y - 6 - t.r * .3, t.r * .5, 0, 7); ctx.fill();
+  }
+
+  // руины
+  for (const b of buildings) if (!b.alive && vis(b.x, b.y, b.w, b.h)) {
+    ctx.fillStyle = '#3d3d44'; ctx.fillRect(b.x + 4, b.y + 4, b.w - 8, b.h - 8);
+    ctx.fillStyle = '#6b5e55';
+    for (const d of b.debris) ctx.fillRect(b.x + d[0] * b.w, b.y + d[1] * b.h, d[2] * b.w * .5, d[2] * b.h * .5);
+  }
+  // здания
+  for (const b of buildings) if (b.alive && vis(b.x, b.y - b.hgt, b.w + b.hgt, b.h + b.hgt)) {
+    const r = b.hp / b.maxhp;
+    ctx.fillStyle = 'rgba(0,0,0,.22)'; ctx.fillRect(b.x + b.hgt * .5, b.y + b.hgt * .3, b.w, b.h);
+    ctx.fillStyle = shade(b.color, .6); ctx.fillRect(b.x, b.y + b.h - b.hgt, b.w, b.hgt);
+    ctx.fillStyle = b.color; ctx.fillRect(b.x, b.y - b.hgt, b.w, b.h);
+    ctx.fillStyle = 'rgba(255,255,255,.55)'; ctx.fillRect(b.x, b.y - b.hgt, b.w, 6);
+    ctx.fillStyle = 'rgba(70,90,120,.55)';
+    for (let wx = b.x + 10; wx < b.x + b.w - 14; wx += 22) ctx.fillRect(wx, b.y + b.h - b.hgt + 8, 10, Math.max(4, b.hgt - 16));
+    if (r < 1) {
+      ctx.fillStyle = `rgba(0,0,0,${(1 - r) * .5})`; ctx.fillRect(b.x, b.y - b.hgt, b.w, b.h + b.hgt);
+      ctx.strokeStyle = '#222'; ctx.lineWidth = 2; ctx.beginPath();
+      const n = Math.floor((1 - r) * 8);
+      for (let i = 0; i < n; i++) { const s = (b.seed * 997 + i * 61) % 1; const x = b.x + s * b.w, y = b.y - b.hgt + ((s * 7.3) % 1) * b.h;
+        ctx.moveTo(x, y); ctx.lineTo(x + 20 * (s - .5), y + 25); ctx.lineTo(x + 10, y + 40 * ((s * 3) % 1)); }
+      ctx.stroke();
+    }
+  }
+
+  // подарки
+  for (const g of gifts) {
+    const gd = GIFTS[g.type];
+    ctx.fillStyle = 'rgba(0,0,0,.25)'; const sr = 8 + g.z * .03; ctx.beginPath(); ctx.ellipse(g.x, g.y, sr, sr * .6, 0, 0, 7); ctx.fill();
+    ctx.save(); ctx.translate(g.x, g.y - g.z); ctx.rotate(g.rot);
+    if (g.type === 'bomb') { ctx.fillStyle = '#1a1a1a'; ctx.beginPath(); ctx.arc(0, 0, 13, 0, 7); ctx.fill();
+      ctx.fillStyle = '#c1121f'; ctx.fillRect(-13, -2, 26, 4); ctx.fillRect(-2, -13, 4, 26);
+      ctx.fillStyle = '#ffb703'; ctx.beginPath(); ctx.arc(10, -10, 4 + Math.random() * 2, 0, 7); ctx.fill(); }
+    else { ctx.fillStyle = gd.color; ctx.fillRect(-9, -9, 18, 18); ctx.fillStyle = '#ffd166'; ctx.fillRect(-2, -9, 4, 18); ctx.fillRect(-9, -2, 18, 4); }
+    ctx.restore();
+  }
+
+  // игроки
+  for (const p of players) if (p.alive) drawSleigh(p);
+
+  // частицы и кольца
+  for (const q of parts) { const a = q.life / q.max; ctx.globalAlpha = Math.min(1, a * (q.kind === 'smoke' ? .6 : 1.2));
+    const s = q.size * (q.kind === 'smoke' ? 2 - a : q.kind === 'fire' ? .5 + a : 1);
+    ctx.fillStyle = q.color; ctx.beginPath(); ctx.arc(q.x, q.y, Math.max(.5, s), 0, 7); ctx.fill(); }
+  ctx.globalAlpha = 1;
+  for (const r of rings) { ctx.strokeStyle = r.color; ctx.globalAlpha = 1 - r.t / .5; ctx.lineWidth = 6; ctx.beginPath(); ctx.arc(r.x, r.y, r.r, 0, 7); ctx.stroke(); }
+  ctx.globalAlpha = 1;
+  ctx.restore();
+
+  drawHud();
+}
+
+function drawAnimal(a, x, y, ph){
+  const s = a.size;
+  ctx.save(); ctx.translate(x, y + Math.sin(time * 10 + ph) * 1.5 * s);
+  ctx.fillStyle = a.color;
+  ctx.beginPath(); ctx.ellipse(0, 0, 18 * s, 10 * s, 0, 0, 7); ctx.fill();
+  ctx.beginPath(); ctx.ellipse(16 * s, 0, 9 * s, 7 * s, 0, 0, 7); ctx.fill();
+  if (a.kind === 'deer') {
+    ctx.fillStyle = '#e63946'; ctx.beginPath(); ctx.arc(24, 0, 3, 0, 7); ctx.fill();
+    ctx.strokeStyle = '#5a3a1c'; ctx.lineWidth = 2;
+    for (const sg of [-1, 1]) { ctx.beginPath(); ctx.moveTo(14, sg * 5); ctx.lineTo(20, sg * 14); ctx.moveTo(18, sg * 11); ctx.lineTo(26, sg * 12); ctx.stroke(); }
+  } else if (a.kind === 'rhino') {
+    ctx.fillStyle = '#e8e8e8'; ctx.beginPath(); ctx.moveTo(22 * s, -3 * s); ctx.lineTo(36 * s, 0); ctx.lineTo(22 * s, 3 * s); ctx.fill();
+    ctx.fillStyle = '#5f5f66'; for (const sg of [-1, 1]) { ctx.beginPath(); ctx.arc(11 * s, sg * 7 * s, 3 * s, 0, 7); ctx.fill(); }
+  } else {
+    ctx.fillStyle = '#868c97'; for (const sg of [-1, 1]) { ctx.beginPath(); ctx.ellipse(10 * s, sg * 12 * s, 8 * s, 6 * s, 0, 0, 7); ctx.fill(); }
+    ctx.strokeStyle = a.color; ctx.lineWidth = 5 * s; ctx.lineCap = 'round';
+    ctx.beginPath(); ctx.moveTo(22 * s, 0); ctx.quadraticCurveTo(32 * s, 6 * s, 38 * s, Math.sin(time * 4 + ph) * 6 * s); ctx.stroke();
+    ctx.lineCap = 'butt';
+  }
+  ctx.restore();
+}
+
+function drawCabin(key){
+  ctx.lineWidth = 1;
+  if (key === 'sleigh') {
+    ctx.strokeStyle = '#d4af37'; ctx.lineWidth = 4;
+    for (const sg of [-1, 1]) { ctx.beginPath(); ctx.moveTo(-36, sg * 25); ctx.lineTo(28, sg * 25); ctx.quadraticCurveTo(38, sg * 25, 38, sg * 18); ctx.stroke(); }
+    ctx.fillStyle = '#b3202a'; ctx.beginPath(); ctx.roundRect(-34, -22, 62, 44, 10); ctx.fill();
+    ctx.fillStyle = '#7d1219'; ctx.beginPath(); ctx.roundRect(-28, -15, 40, 30, 6); ctx.fill();
+  } else if (key === 'sofa') {
+    ctx.fillStyle = '#7a4fa3'; ctx.beginPath(); ctx.roundRect(-34, -22, 62, 44, 8); ctx.fill();
+    ctx.fillStyle = '#5a3780'; ctx.fillRect(-34, -22, 10, 44); ctx.fillRect(-24, -22, 52, 8); ctx.fillRect(-24, 14, 52, 8);
+    ctx.fillStyle = '#9a6fc7'; ctx.fillRect(-20, -12, 40, 24);
+  } else if (key === 'bath') {
+    ctx.fillStyle = '#eef3f6'; ctx.beginPath(); ctx.roundRect(-36, -23, 68, 46, 22); ctx.fill();
+    ctx.fillStyle = '#9fd3f2'; ctx.beginPath(); ctx.roundRect(-30, -17, 56, 34, 16); ctx.fill();
+    ctx.fillStyle = '#9aa5ad'; ctx.beginPath(); ctx.arc(-36, 0, 4, 0, 7); ctx.fill();
+  } else {
+    ctx.fillStyle = '#dfe6ea'; ctx.beginPath(); ctx.roundRect(-34, -22, 62, 44, 4); ctx.fill();
+    ctx.strokeStyle = '#8a959c'; ctx.lineWidth = 2; ctx.beginPath(); ctx.moveTo(-34, -22); ctx.lineTo(28, -22); ctx.lineTo(28, 22); ctx.lineTo(-34, 22); ctx.closePath(); ctx.moveTo(-6, -22); ctx.lineTo(-6, 22); ctx.stroke();
+    ctx.fillStyle = '#6b757c'; ctx.fillRect(-3, -12, 4, 10); ctx.fillRect(-3, 4, 4, 10);
+  }
+}
+
+function drawSleigh(p){
+  const a = p.animal, bob = Math.sin(time * 3 + p.id) * 3;
+  ctx.fillStyle = 'rgba(0,0,0,.22)'; ctx.beginPath(); ctx.ellipse(p.x + 22, p.y + 40, 60 + a.size * 15, 24, p.angle, 0, 7); ctx.fill();
+  ctx.save(); ctx.translate(p.x, p.y + bob); ctx.rotate(p.angle);
+  const rows = 2, gap = 44 * a.size, start = 60 + a.size * 10;
+  ctx.strokeStyle = '#4a3320'; ctx.lineWidth = 2;
+  ctx.beginPath(); ctx.moveTo(26, 0); ctx.lineTo(start + (rows - 1) * gap, 0); ctx.stroke();
+  for (let r = 0; r < rows; r++) for (const sg of [-1, 1]) drawAnimal(a, start + r * gap, sg * 14 * a.size, r * 2 + sg);
+  drawCabin(p.cabinKey);
+  ctx.fillStyle = '#8b5a2b'; ctx.beginPath(); ctx.arc(-24, 0, 9, 0, 7); ctx.fill();
+  ctx.fillStyle = GIFTS[p.gift].color === '#1a1a1a' ? '#c1121f' : '#ffd166'; ctx.fillRect(-26, -2, 6, 4);
+  ctx.fillStyle = '#c1121f'; ctx.beginPath(); ctx.arc(2, 0, 9, 0, 7); ctx.fill();
+  ctx.fillStyle = '#fff'; ctx.beginPath(); ctx.ellipse(10, 0, 4, 5, 0, 0, 7); ctx.fill();
+  ctx.fillStyle = '#e63946'; ctx.beginPath(); ctx.arc(1, 0, 6, 0, 7); ctx.fill();
+  ctx.strokeStyle = '#fff'; ctx.lineWidth = 2; ctx.beginPath(); ctx.arc(1, 0, 6, 0, 7); ctx.stroke();
+  ctx.fillStyle = '#fff'; ctx.beginPath(); ctx.arc(-5, 0, 2.5, 0, 7); ctx.fill();
+  ctx.restore();
+  ctx.fillStyle = '#fff'; ctx.font = 'bold 14px Segoe UI'; ctx.textAlign = 'center'; ctx.lineWidth = 3; ctx.strokeStyle = '#0006';
+  const lbl = gameMode === 'coop' ? 'P' + (p.id + 1) : ''; if (lbl) { ctx.strokeText(lbl, p.x, p.y - 50); ctx.fillText(lbl, p.x, p.y - 50); }
+}
+
+function bar(x, y, w, h, f, c){ ctx.fillStyle = 'rgba(0,0,0,.5)'; ctx.fillRect(x, y, w, h); ctx.fillStyle = c; ctx.fillRect(x, y, w * clamp(f, 0, 1), h); }
+
+function drawHud(){
+  // снег поверх
+  ctx.fillStyle = 'rgba(255,255,255,.8)';
+  for (const f of flakes) { f.y += f.v / H * (1 / 60); if (f.y > 1) { f.y = 0; f.x = Math.random(); } ctx.fillRect(f.x * W, f.y * H, f.s, f.s); }
+
+  players.forEach((p, i) => {
+    const x = i ? W - 250 : 16, y = 16;
+    ctx.fillStyle = 'rgba(10,20,40,.65)'; ctx.beginPath(); ctx.roundRect(x - 6, y - 6, 240, 132, 10); ctx.fill();
+    ctx.fillStyle = '#fff'; ctx.textAlign = 'left'; ctx.font = 'bold 15px Segoe UI';
+    ctx.fillText(`${i ? '🧑‍🎄' : '🎅'} Игрок ${i + 1}  ·  ★ ${Math.floor(p.score)}`, x, y + 12);
+    bar(x, y + 22, 228, 12, p.hp / p.maxhp, '#e63946');
+    bar(x, y + 40, 228, 8, p.stam / p.maxStam, '#4cc9f0');
+    ctx.font = '13px Segoe UI';
+    ctx.fillText(p.tp > 0 ? `Телепорт: ${Math.ceil(p.tp)} с` : 'Телепорт: ГОТОВ', x, y + 66);
+    bar(x, y + 72, 228, 6, 1 - p.tp / TP_COOLDOWN, p.tp > 0 ? '#adb5bd' : '#80ed99');
+    ctx.fillText(`Подарок: ${GIFTS[p.gift].name}`, x, y + 98);
+    ctx.fillText(p.alive ? `Сбито: ${p.kills}` : `Возрождение через ${Math.ceil(p.respawn)} с`, x, y + 116);
+  });
+
+  // прогресс разрушения
+  const left = buildings.reduce((s, b) => s + (b.alive ? b.hp : 0), 0);
+  const pct = Math.round((1 - left / totalHp) * 100), dead = buildings.filter(b => !b.alive).length;
+  ctx.textAlign = 'center'; ctx.font = 'bold 18px Segoe UI'; ctx.fillStyle = '#1b2a41';
+  ctx.fillText(`Разрушено: ${pct}%  (${dead}/${buildings.length} зданий)`, W / 2, 28);
+
+  // мини-карта
+  const m = minimap; m.s = 170; m.x = W / 2 - m.s / 2; m.y = H - m.s - 14;
+  ctx.fillStyle = 'rgba(244,248,251,.9)'; ctx.fillRect(m.x, m.y, m.s, m.s);
+  ctx.strokeStyle = '#1b2a41'; ctx.lineWidth = 2; ctx.strokeRect(m.x, m.y, m.s, m.s);
+  const k = m.s / WORLD;
+  ctx.fillStyle = '#6a7380'; for (const c of cities) ctx.fillRect(m.x + c.x * k, m.y + c.y * k, c.w * k, c.h * k);
+  ctx.fillStyle = '#ff7b00'; for (const b of buildings) if (!b.alive) ctx.fillRect(m.x + b.x * k, m.y + b.y * k, 2, 2);
+  ctx.strokeStyle = '#0006'; ctx.lineWidth = 1;
+  ctx.strokeRect(m.x + (cam.x - W / 2 / cam.z) * k, m.y + (cam.y - H / 2 / cam.z) * k, W / cam.z * k, H / cam.z * k);
+  players.forEach((p, i) => { ctx.fillStyle = i ? '#3a86ff' : '#e63946'; ctx.beginPath(); ctx.arc(m.x + p.x * k, m.y + p.y * k, 4, 0, 7); ctx.fill(); });
+  ctx.fillStyle = '#1b2a41'; ctx.font = '11px Segoe UI'; ctx.fillText('клик — телепорт (P1)', W / 2, m.y - 5);
+
+  // сообщения
+  ctx.font = 'bold 22px Segoe UI';
+  msgs.forEach((mm, i) => { ctx.globalAlpha = Math.min(1, mm.life); ctx.fillStyle = '#d62839'; ctx.fillText(mm.t, W / 2, 80 + i * 30); });
+  ctx.globalAlpha = 1;
+}
+
+/* ---------- цикл ---------- */
+let last = performance.now();
+function frame(now){
+  const dt = Math.min(.05, (now - last) / 1000); last = now;
+  if (running) update(dt);
+  draw();
+  requestAnimationFrame(frame);
+}
+buildMenu();
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
