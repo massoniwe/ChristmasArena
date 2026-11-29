@@ -362,7 +362,7 @@ function processOSM(json, lat0, lon0){
         if (!(hm > 0)) { const lv = parseFloat(t['building:levels']); hm = lv > 0 ? lv * 3.2 + 1 : (TYPEH[t.building] || (6 + hash * 12)); }
         const h = clamp(hm / M_PER_UNIT, 14, 450) + (out.b.length % 9) * .2;
         out.b.push([R1(r.cx), R1(r.cz), R1(r.hw), R1(r.hd), Math.round(r.th * 1000) / 1000, Math.round(h * 10) / 10, Math.floor(hash * PALETTE.length)]);
-      } else if (t.highway) out.r.push({ w: ROADW[t.highway] || 14, p: flat(conv(e.geometry)) });
+      } else if (t.highway) { if (t.tunnel && t.tunnel !== 'no') continue; out.r.push({ w: ROADW[t.highway] || 14, p: flat(conv(e.geometry)) }); }
       else if (isWater(t)) out.water.push(flat(conv(e.geometry)));
       else if (isPark(t)) out.park.push(flat(conv(e.geometry)));
     } else if (e.type === 'relation' && e.members) {
@@ -389,7 +389,7 @@ async function fetchOverpass(q, setStatus){
   throw lastErr || new Error('нет ответа');
 }
 async function loadWorld(lat, lon, setStatus){
-  const key = `osm2_${lat.toFixed(4)}_${lon.toFixed(4)}`;
+  const key = `osm3_${lat.toFixed(4)}_${lon.toFixed(4)}`;
   try { const c = localStorage.getItem(key); if (c) { setStatus('Карта из кэша…'); return JSON.parse(c); } } catch (e) {}
   const half = WORLD * M_PER_UNIT / 2, dLat = half / 110574, dLon = half / (111320 * Math.cos(lat * Math.PI / 180));
   const bb = `(${lat - dLat},${lon - dLon},${lat + dLat},${lon + dLon})`;
@@ -436,9 +436,57 @@ function buildFiction(){
   const c0 = cities[0]; spawn = { x: c0.x + c0.w / 2, z: c0.z - 300 };
 }
 
+// Убирает наложение зданий на дороги: подрезает прямоугольник со стороны дороги, а если здание стоит прямо на дороге — удаляет.
+function filterBuildings(d){
+  const CS = 3, n = Math.ceil(WORLD / CS), g = new Uint8Array(n * n);
+  for (const r of d.r) {
+    if (r.w < 14) continue;
+    const hw = r.w / 2, p = r.p;
+    for (let i = 0; i + 3 < p.length; i += 2) {
+      const ax = p[i], az = p[i + 1], bx = p[i + 2], bz = p[i + 3], dx = bx - ax, dz = bz - az, L2 = dx * dx + dz * dz;
+      const x0 = Math.max(0, Math.floor((Math.min(ax, bx) - hw) / CS)), x1 = Math.min(n - 1, Math.floor((Math.max(ax, bx) + hw) / CS));
+      const z0 = Math.max(0, Math.floor((Math.min(az, bz) - hw) / CS)), z1 = Math.min(n - 1, Math.floor((Math.max(az, bz) + hw) / CS));
+      for (let cz = z0; cz <= z1; cz++) for (let cx = x0; cx <= x1; cx++) {
+        const px = (cx + .5) * CS, pz = (cz + .5) * CS;
+        const t = L2 > 0 ? clamp(((px - ax) * dx + (pz - az) * dz) / L2, 0, 1) : 0;
+        if (Math.hypot(px - ax - t * dx, pz - az - t * dz) <= hw) g[cz * n + cx] = 1;
+      }
+    }
+  }
+  const road = (x, z) => { const ix = Math.floor(x / CS), iz = Math.floor(z / CS); return ix >= 0 && iz >= 0 && ix < n && iz < n && g[iz * n + ix] === 1; };
+  const out = [], S = 10;
+  let trimmed = 0, dropped = 0;
+  for (const a of d.b) {
+    const cx = a[0], cz = a[1], th = a[4], c = Math.cos(th), s = Math.sin(th);
+    let u0 = -a[2], u1 = a[2], v0 = -a[3], v1 = a[3], f = 0, cut = false;
+    for (let it = 0; it <= 10; it++) {
+      let hits = 0; const side = [0, 0, 0, 0];
+      for (let i = 0; i < S; i++) for (let j = 0; j < S; j++) {
+        const u = u0 + (i + .5) / S * (u1 - u0), v = v0 + (j + .5) / S * (v1 - v0);
+        if (!road(cx + u * c - v * s, cz + u * s + v * c)) continue;
+        hits++;
+        if (i < 2) side[0]++; if (i >= S - 2) side[1]++; if (j < 2) side[2]++; if (j >= S - 2) side[3]++;
+      }
+      f = hits / (S * S);
+      if (f < .04 || it === 10) break;
+      let w = 0; for (let k = 1; k < 4; k++) if (side[k] > side[w]) w = k;
+      if (side[w] / (2 * S) < .1) break;
+      cut = true;
+      if (w < 2) { const k = (u1 - u0) * .2; if (w === 0) u0 += k; else u1 -= k; } else { const k = (v1 - v0) * .2; if (w === 2) v0 += k; else v1 -= k; }
+      if (u1 - u0 < 8 || v1 - v0 < 8) { f = 1; break; }
+    }
+    if (f > .25) { dropped++; continue; }
+    if (cut) trimmed++;
+    const cu = (u0 + u1) / 2, cv = (v0 + v1) / 2;
+    out.push([cx + cu * c - cv * s, cz + cu * s + cv * c, (u1 - u0) / 2, (v1 - v0) / 2, th, a[5], a[6]]);
+  }
+  console.log(`Фильтр зданий: ${d.b.length} -> ${out.length} (подрезано ${trimmed}, удалено ${dropped})`);
+  return out;
+}
+
 function buildOSM(d){
   hpK = .05;
-  d.b.forEach(a => mkBuilding(a[0], a[1], a[2], a[3], a[4], a[5], PALETTE[a[6]]));
+  filterBuildings(d).forEach(a => mkBuilding(a[0], a[1], a[2], a[3], a[4], a[5], PALETTE[a[6]]));
   const water = new THREE.Mesh(polyGeo(d.water, .12), flatMat('#9ec3dd', -1)), park = new THREE.Mesh(polyGeo(d.park, .2), flatMat('#cfe3d0', -2)),
         road = new THREE.Mesh(roadGeo(d.r, .35), flatMat('#6e7683', -4));
   [water, park, road].forEach(m => { m.receiveShadow = true; m.frustumCulled = false; scene.add(m); });
