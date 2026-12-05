@@ -1,0 +1,37 @@
+<!DOCTYPE html>
+<html><head><meta charset="utf-8"><title>Sleigh preview</title>
+<style>html,body{margin:0;height:100%;overflow:hidden;background:#9bbfe0}#i{position:fixed;left:8px;top:8px;font:13px sans-serif;color:#123}</style></head>
+<body><div id="i">drag - rotate, wheel - zoom (or ?a=azimuth&e=elevation&d=distance)</div>
+<script src="../../three.min.js"></script>
+<script>
+const q = new URLSearchParams(location.search);
+let az = +(q.get('a') ?? 35) * Math.PI / 180, el = +(q.get('e') ?? 18) * Math.PI / 180, dist = +(q.get('d') ?? 7);
+const r = new THREE.WebGLRenderer({ antialias: true }); r.setSize(innerWidth, innerHeight); document.body.prepend(r.domElement);
+const scene = new THREE.Scene(); scene.background = new THREE.Color('#bcd7f0');
+scene.add(new THREE.HemisphereLight('#ffffff', '#8fa6bf', .9));
+const sun = new THREE.DirectionalLight('#fff4e0', .8); sun.position.set(4, 8, 5); scene.add(sun);
+const ground = new THREE.Mesh(new THREE.PlaneGeometry(40, 40), new THREE.MeshLambertMaterial({ color: '#9fb2c4' })); ground.rotation.x = -Math.PI / 2; scene.add(ground);
+const cam = new THREE.PerspectiveCamera(45, innerWidth / innerHeight, .1, 100);
+function place() { cam.position.set(Math.sin(az) * Math.cos(el) * dist, .8 + Math.sin(el) * dist, Math.cos(az) * Math.cos(el) * dist); cam.lookAt(0, .7, 1); }
+Promise.all([fetch('Sleigh.obj').then(x => x.text()), fetch('Sleigh.mtl').then(x => x.text())]).then(([obj, mtl]) => {
+  const mats = {}; let cur;
+  for (const l of mtl.split('\n')) { const t = l.trim().split(/\s+/); if (t[0] === 'newmtl') mats[cur = t[1]] = { kd: [1, 1, 1], ke: null }; if (t[0] === 'Kd') mats[cur].kd = t.slice(1).map(Number); if (t[0] === 'Ke') mats[cur].ke = t.slice(1).map(Number); }
+  const V = [], N = [], groups = {}; let g;
+  for (const l of obj.split('\n')) {
+    const t = l.trim().split(/\s+/);
+    if (t[0] === 'v') V.push(t.slice(1).map(Number)); else if (t[0] === 'vn') N.push(t.slice(1).map(Number));
+    else if (t[0] === 'usemtl') g = groups[t[1]] = groups[t[1]] || { p: [], n: [] };
+    else if (t[0] === 'f') for (const f of t.slice(1)) { const [vi, , ni] = f.split('/').map(Number); g.p.push(...V[vi - 1]); g.n.push(...N[ni - 1]); }
+  }
+  for (const m in groups) {
+    const geo = new THREE.BufferGeometry(); geo.setAttribute('position', new THREE.Float32BufferAttribute(groups[m].p, 3)); geo.setAttribute('normal', new THREE.Float32BufferAttribute(groups[m].n, 3));
+    const d = mats[m], mat = new THREE.MeshLambertMaterial({ color: new THREE.Color(...d.kd), emissive: d.ke ? new THREE.Color(...d.ke) : 0x000000 });
+    scene.add(new THREE.Mesh(geo, mat));
+  }
+  window.ready = true;
+});
+let drag = null; r.domElement.onmousedown = e => drag = e; addEventListener('mouseup', () => drag = null);
+addEventListener('mousemove', e => { if (drag) { az -= e.movementX * .01; el = Math.max(-.2, Math.min(1.4, el + e.movementY * .01)); } });
+addEventListener('wheel', e => { dist = Math.max(3, Math.min(20, dist + e.deltaY * .01)); });
+(function loop() { place(); r.render(scene, cam); requestAnimationFrame(loop); })();
+</script></body></html>
